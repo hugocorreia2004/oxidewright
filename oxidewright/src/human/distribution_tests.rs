@@ -477,13 +477,26 @@ fn times_between_keys_follow_the_model() {
     let date: Vec<char> = "11111111".chars().collect();
     let starts: HashSet<usize> = [2, 4].into_iter().collect();
     let at = mean_sd(&sample(N, || {
-        h.flight_ms(&t, &date, 4, (alpha, beta), Some(&starts))
+        h.flight_ms(&t, &date, 4, (alpha, beta), Some((&starts, 1.0)))
     }))
     .0;
     let inside = mean_sd(&sample(N, || {
-        h.flight_ms(&t, &date, 5, (alpha, beta), Some(&starts))
+        h.flight_ms(&t, &date, 5, (alpha, beta), Some((&starts, 1.0)))
     }))
     .0;
     // 220-600 ms more on average (the fatigue of one key apart is negligible).
     assert_close("block pause", at - inside, 410.0, 0.03);
+
+    // A person who stops twice as long between blocks (`group_pause(2.0)`):
+    // twice the extra pause at the block starts, the same inside a block.
+    let at2 = mean_sd(&sample(N, || {
+        h.flight_ms(&t, &date, 4, (alpha, beta), Some((&starts, 2.0)))
+    }))
+    .0;
+    let inside2 = mean_sd(&sample(N, || {
+        h.flight_ms(&t, &date, 5, (alpha, beta), Some((&starts, 2.0)))
+    }))
+    .0;
+    assert_close("block pause x2", at2 - inside2, 820.0, 0.03);
+    assert_close("inside a block x2", inside2, inside, 0.03);
 }
