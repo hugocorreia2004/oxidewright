@@ -464,6 +464,7 @@ impl Human {
             errors: true,
             focused: false,
             groups: Vec::new(),
+            group_pause: 1.0,
             verify: false,
         }
     }
@@ -533,15 +534,15 @@ impl Human {
     /// The time (ms) between key `i - 1` and key `i` of `text`: log-logistic,
     /// adjusted by the letter pair, the hands, warm-up and fatigue, a pause
     /// after a space, now and then a hesitation, and the pauses between
-    /// blocks (`groups`: the block starts) or, without blocks, at the
-    /// boundaries of the content.
+    /// blocks (`groups`: the block starts and the factor of that pause) or,
+    /// without blocks, at the boundaries of the content.
     pub(crate) fn flight_ms(
         &self,
         traits: &Traits,
         text: &[char],
         i: usize,
         (alpha, beta): (f64, f64),
-        groups: Option<&HashSet<usize>>,
+        groups: Option<(&HashSet<usize>, f64)>,
     ) -> f64 {
         let rnd = self.rnd();
         let (prev, ch) = (text[i - 1], text[i]);
@@ -560,10 +561,11 @@ impl Human {
         if rnd.random() < traits.hesitation_chance {
             fl += rnd.uniform(180.0, 650.0);
         }
-        if let Some(boundaries) = groups {
-            // Next block (day → month, a phone group): a longer pause.
+        if let Some((boundaries, factor)) = groups {
+            // Next block (day → month, a phone group): a longer pause, as
+            // long as this person makes it (`TypeText::group_pause`).
             if boundaries.contains(&i) {
-                fl += rnd.uniform(220.0, 600.0);
+                fl += rnd.uniform(220.0, 600.0) * factor;
             }
         } else if let Some((lo, hi)) = boundary_bump(prev, ch) {
             fl += rnd.uniform(lo, hi);
@@ -605,7 +607,7 @@ impl Human {
                     &text,
                     i,
                     (alpha, beta),
-                    (!t.groups.is_empty()).then_some(&boundaries),
+                    (!t.groups.is_empty()).then_some((&boundaries, t.group_pause)),
                 );
                 self.sleep(fl).await;
             }
@@ -671,6 +673,7 @@ pub struct TypeText {
     pub(super) errors: bool,
     pub(super) focused: bool,
     pub(super) groups: Vec<usize>,
+    pub(super) group_pause: f64,
     pub(super) verify: bool,
 }
 
@@ -704,6 +707,20 @@ impl TypeText {
     /// pauses follow the content (letters/digits, `@`, punctuation, long numbers).
     pub fn groups(mut self, groups: impl Into<Vec<usize>>) -> Self {
         self.groups = groups.into();
+        self
+    }
+
+    /// How long this person pauses between the blocks of [`groups`](Self::groups),
+    /// as a factor of the usual pause (220–600 ms; default 1). A person keeps
+    /// their own habit: one pauses briefly between the groups of a phone
+    /// number, another stops for longer. A factor that is not finite and
+    /// positive is ignored (1).
+    pub fn group_pause(mut self, factor: f64) -> Self {
+        self.group_pause = if factor.is_finite() && factor > 0.0 {
+            factor
+        } else {
+            1.0
+        };
         self
     }
 

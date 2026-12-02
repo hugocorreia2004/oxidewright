@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `TypeText::group_pause(factor)`: how long this person pauses between the
+  blocks of `groups`, as a factor of the usual 220–600 ms (default 1, so
+  nothing changes without it). Lets each simulated person keep their own
+  habit when typing numbers in blocks.
+
 ### Breaking Changes
 
 - `Page::screenshot` no longer brings the page to the front before the capture;
