@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::math::{clamp_viewport, pnoise1};
+use super::math::{Rnd, clamp_viewport, pnoise1};
 use super::{Human, wait_until};
 use crate::{Page, Result};
 
@@ -312,39 +312,58 @@ impl Human {
             .await;
     }
 
-    /// One push of the wheel: `total` px in small events every 10-20 ms,
-    /// slowing down at the end, over `duration_ms`, so the page glides like
-    /// with a real wheel (one protocol event of 100 px is a jump).
+    /// One push of the wheel: `total` px over about `duration_ms`, in the
+    /// small events of [`wheel_plan`] (one per display frame, each a little
+    /// early or late; the speed rises fast and then dies away), so the page
+    /// glides like with a real wheel (one protocol event of 100 px is a
+    /// jump). The times are the hand's, not the pace's.
     pub(crate) async fn wheel_push(&self, page: &Page, total: f64, duration_ms: f64) -> Result<()> {
-        let rnd = self.rnd();
         let sign = if total < 0.0 { -1.0 } else { 1.0 };
-        let px = total.abs().round().max(1.0);
-        let steps = ((duration_ms / rnd.uniform(10.0, 20.0)).round() as usize).max(2);
-        let weights: Vec<f64> = (0..steps)
-            .map(|i| (1.0 - i as f64 / steps as f64).powf(1.6) * rnd.uniform(0.85, 1.15))
-            .collect();
-        let sum: f64 = weights.iter().sum();
-        let (mut done, mut acc) = (0.0, 0.0);
+        let plan = wheel_plan(&self.rnd(), total.abs(), duration_ms, self.frame_ms());
         let t0 = Instant::now();
         let mouse = page.mouse();
-        for (i, w) in weights.iter().enumerate() {
-            acc += w;
-            let upto = if i == steps - 1 {
-                px
-            } else {
-                (px * acc / sum).round()
-            };
-            let delta = upto - done;
+        for (at_ms, delta) in plan {
+            wait_until(t0 + Duration::from_secs_f64(at_ms / 1000.0)).await;
             if delta > 0.0 {
                 self.guard("turning the mouse wheel", mouse.wheel(0.0, sign * delta))
                     .await?;
-                done = upto;
             }
-            wait_until(
-                t0 + Duration::from_secs_f64((i + 1) as f64 * duration_ms / steps as f64 / 1000.0),
-            )
-            .await;
         }
+        Ok(())
+    }
+
+    /// Between two scroll gestures: now and then (the person's
+    /// [`Traits::scroll_mouse`]) the hand moves the mouse a little, mostly a
+    /// small adjustment and sometimes a larger shift, within the gap; the rest
+    /// of the gap it rests. Never during a push (the wheel acts on what is
+    /// under the mouse) and never on a touch screen.
+    async fn rest_between_gestures(&self, page: &Page, gap_ms: f64) -> Result<()> {
+        let cfg = self.cfg();
+        let rnd = self.rnd();
+        let real_ms = gap_ms * cfg.pace;
+        if cfg.mobile
+            || !cfg.human_mouse
+            || real_ms < 150.0
+            || rnd.random() >= self.traits().scroll_mouse
+        {
+            self.sleep(gap_ms).await;
+            return Ok(());
+        }
+        let end = Instant::now() + Duration::from_secs_f64(real_ms / 1000.0);
+        let (x, y) = self.mouse_position(page);
+        let (nx, ny) = if rnd.random() < 0.8 {
+            clamp_viewport(x + rnd.gauss(0.0, 7.0), y + rnd.gauss(0.0, 5.0))
+        } else {
+            clamp_viewport(x + rnd.gauss(0.0, 30.0), y + rnd.gauss(0.0, 22.0))
+        };
+        // Start the move after a moment of the gap, not right at its start.
+        self.sleep_plain(real_ms * rnd.uniform(0.1, 0.35)).await;
+        let budget = end.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(budget, self.move_to_target(page, nx, ny, 40.0)).await {
+            Err(_) => return Ok(()), // the gap is over: the move stops where it is
+            Ok(r) => r?,
+        }
+        wait_until(end).await;
         Ok(())
     }
 
@@ -379,26 +398,31 @@ impl Human {
         };
         self.count_variation(&format!("scroll_{}", style.as_str()));
         let (px_r, dur_r, inside_r, per_r, between_r) = style.pattern();
+        let tempo = self.traits().scroll_tempo;
         let mut left = distance.max(20.0);
         while left > 0.0 {
             let pushes = rnd.randint(per_r.0, per_r.1);
             let mut k = 0;
             while k < pushes && left > 0.0 {
                 // A flick goes past the target (corrected at the end); the others stop near it.
-                let mut px = rnd.uniform(px_r.0, px_r.1).round();
+                let mut px = rnd
+                    .triangular(px_r.0, px_r.1, (px_r.0 + px_r.1) / 2.0)
+                    .round();
                 if style != ScrollStyle::Flick || px < left {
                     px = px.min(left.max(20.0));
                 }
-                self.wheel_push(page, sign * px, rnd.uniform(dur_r.0, dur_r.1))
-                    .await?;
+                let push_ms = rnd.uniform(dur_r.0, dur_r.1) * tempo;
+                self.wheel_push(page, sign * px, push_ms).await?;
                 left -= px;
                 if k < pushes - 1 && left > 0.0 {
-                    self.sleep(rnd.uniform(inside_r.0, inside_r.1)).await;
+                    self.sleep(skewed_gap(&rnd, inside_r, GAP_INSIDE_SIGMA) * tempo)
+                        .await;
                 }
                 k += 1;
             }
             if left > 0.0 {
-                self.sleep(rnd.uniform(between_r.0, between_r.1)).await;
+                let gap = skewed_gap(&rnd, between_r, GAP_BETWEEN_SIGMA) * tempo;
+                self.rest_between_gestures(page, gap).await?;
             }
         }
         // Went past (a flick, or sometimes the others): a small push back.
@@ -502,4 +526,63 @@ impl Human {
         self.click_with_timeout(accept, timeout_ms).await?;
         Ok(true)
     }
+}
+
+/// The spread of the gaps between the pushes of one gesture.
+pub(crate) const GAP_INSIDE_SIGMA: f64 = 0.4;
+/// The spread of the gaps between two gestures: longer stops are likelier.
+pub(crate) const GAP_BETWEEN_SIGMA: f64 = 0.55;
+
+/// A gap of a scroll, ms: log-normal with the same mean as the range `lo-hi`
+/// (so a scroll lasts as long on average), mostly near the middle and now and
+/// then much longer, kept within half of `lo` and three times `hi`. People's
+/// pauses have that long right tail; a flat range with hard ends does not.
+pub(crate) fn skewed_gap(rnd: &Rnd, (lo, hi): (f64, f64), sigma: f64) -> f64 {
+    let mean = (lo + hi) / 2.0;
+    rnd.lognorm(mean.ln() - sigma * sigma / 2.0, sigma)
+        .clamp(lo * 0.5, hi * 3.0)
+}
+
+/// The events of one wheel push of `total` px (positive) lasting about
+/// `duration_ms`: `(ms from the start, px)`, one per display frame of
+/// `frame_ms`, each up to ~15% early or late like the events of a real device,
+/// not on a metronome. The speed rises
+/// over the first events and then dies away (`x^a * (1-x)^b`, a different
+/// curve each push); the deltas are whole pixels and add up to `total`
+/// exactly (frames with nothing left to move send no event: px 0).
+pub(crate) fn wheel_plan(
+    rnd: &Rnd,
+    total: f64,
+    duration_ms: f64,
+    frame_ms: f64,
+) -> Vec<(f64, f64)> {
+    let px = total.abs().round().max(1.0);
+    let frame = if frame_ms.is_finite() && frame_ms > 0.0 {
+        frame_ms
+    } else {
+        1000.0 / 60.0
+    };
+    let steps = ((duration_ms.max(frame * 2.0) / frame).round() as usize).max(2);
+    let (rise, fall) = (rnd.uniform(0.35, 0.9), rnd.uniform(1.3, 2.6));
+    let weights: Vec<f64> = (0..steps)
+        .map(|i| {
+            let x = (i as f64 + 0.5) / steps as f64;
+            x.powf(rise) * (1.0 - x).powf(fall) * rnd.uniform(0.85, 1.15)
+        })
+        .collect();
+    let sum: f64 = weights.iter().sum();
+    let mut plan = Vec::with_capacity(steps);
+    let (mut at, mut done, mut acc) = (0.0, 0.0, 0.0);
+    for (i, w) in weights.iter().enumerate() {
+        acc += w;
+        let upto = if i == steps - 1 {
+            px
+        } else {
+            (px * acc / sum).round()
+        };
+        plan.push((at, upto - done));
+        done = upto;
+        at += frame * rnd.gauss(1.0, 0.08).clamp(0.85, 1.15);
+    }
+    plan
 }

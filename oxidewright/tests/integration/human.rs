@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use crate::common::*;
 use oxidewright::Page;
-use oxidewright::human::{Human, KeyboardLayout, ReadStyle, ScrollDirection, Speed};
+use oxidewright::human::{Human, KeyboardLayout, ReadStyle, ScrollDirection, ScrollStyle, Speed};
 
 /// Records the trusted mouse, key, wheel and touch events of the page.
 const RECORDER: &str = r#"<script>
@@ -309,6 +309,58 @@ fn scrolls_with_the_wheel_to_click_a_far_element() {
             .unwrap();
         let y2: f64 = t.page.evaluate("() => scrollY").await.unwrap();
         assert!(y2 < y - 1000.0, "{y} -> {y2}");
+    });
+}
+
+/// The mouse moves (trusted `mousemove`) between the first and the last wheel
+/// event of a scroll of `px`, for a person whose hand moves between gestures
+/// with `chance`.
+async fn moves_while_scrolling(page: &Page, seed: u64, chance: f64, px: f64) -> (usize, Vec<f64>) {
+    page.set_content(format!(r#"{RECORDER}<div style="height:8000px"></div>"#))
+        .await
+        .unwrap();
+    let human = Human::with_seed(seed);
+    let mut traits = human.traits();
+    traits.scroll_mouse = chance;
+    traits.scroll_style = ScrollStyle::Hiccups;
+    human.set_traits(traits);
+    human
+        .move_to_target(page, 640.0, 360.0, 50.0)
+        .await
+        .unwrap();
+    human.scroll(page, px, ScrollDirection::Down).await.unwrap();
+    let ev = events(page).await;
+    let wheel_times: Vec<f64> = ev
+        .iter()
+        .filter(|e| e.kind == "wheel")
+        .map(|e| e.t)
+        .collect();
+    let (first, last) = (wheel_times[0], *wheel_times.last().unwrap());
+    let moves = ev
+        .iter()
+        .filter(|e| e.kind == "mousemove" && e.t > first && e.t < last)
+        .count();
+    (moves, wheel_times)
+}
+
+#[test]
+fn between_scroll_gestures_the_hand_may_move_the_mouse() {
+    run(|t| async move {
+        // A hand that always moves between gestures: the mouse moves during the scroll.
+        let (moves, wheels) = moves_while_scrolling(&t.page, 9, 1.0, 1500.0).await;
+        assert!(moves > 0, "the mouse never moved while scrolling");
+        // Inside a push the wheel events come about one per frame, not on a metronome.
+        let gaps: Vec<f64> = wheels
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|g| *g < 40.0)
+            .collect();
+        let distinct: std::collections::HashSet<i64> =
+            gaps.iter().map(|g| (g * 10.0).round() as i64).collect();
+        assert!(gaps.len() > 10 && distinct.len() > 5, "{gaps:?}");
+        // A hand that rests: still during the whole scroll.
+        let (moves, _) = moves_while_scrolling(&t.page, 9, 0.0, 1500.0).await;
+        assert_eq!(moves, 0, "the mouse moved for a person who keeps it still");
     });
 }
 

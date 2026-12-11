@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::f64::consts::PI;
 
 use super::math::{Rnd, clamp};
-use super::pauses::Reading;
-use super::{Human, PauseKind, ReadingKind, ScrollStyle, Speed, Traits};
+use super::pauses::{GAP_BETWEEN_SIGMA, GAP_INSIDE_SIGMA, Reading, skewed_gap, wheel_plan};
+use super::{Human, PauseKind, ReadingKind, SCROLL_TEMPO_SIGMA, ScrollStyle, Speed, Traits};
 
 const N: usize = 200_000;
 
@@ -247,6 +247,103 @@ fn traits_follow_the_model() {
     ] {
         assert_share(style.as_str(), count(&|t| t.scroll_style == style), n, p);
     }
+
+    // Scroll tempo: log-normal with mean 1, clamped to 0.65-1.55.
+    let reference = Rnd::new(Some(91));
+    let s = SCROLL_TEMPO_SIGMA;
+    let expected = mean_sd(&sample(N, || {
+        (-s * s / 2.0 + s * reference.gauss(0.0, 1.0))
+            .exp()
+            .clamp(0.65, 1.55)
+    }))
+    .0;
+    let tempo = col(&|t| t.scroll_tempo);
+    assert_close("scroll tempo mean", mean_sd(&tempo).0, expected, 0.01);
+    assert!(tempo.iter().all(|t| (0.65..=1.55).contains(t)));
+    assert!(
+        count(&|t| t.scroll_tempo < 0.85) > n / 10 && count(&|t| t.scroll_tempo > 1.15) > n / 10,
+        "people scroll at clearly different tempos"
+    );
+    // The hand between gestures: 65% move it now and then (0.3-0.75), 35% keep it still.
+    assert_share("mouse movers", count(&|t| t.scroll_mouse >= 0.3), n, 0.65);
+    assert_close(
+        "scroll mouse mean",
+        mean_sd(&col(&|t| t.scroll_mouse)).0,
+        0.65 * 0.525 + 0.35 * 0.04,
+        0.01,
+    );
+}
+
+#[test]
+fn scroll_gaps_keep_their_mean_and_get_a_long_tail() {
+    let rnd = Rnd::new(Some(5));
+    for (range, sigma) in [
+        ((150.0, 450.0), GAP_BETWEEN_SIGMA),
+        ((350.0, 1300.0), GAP_BETWEEN_SIGMA),
+        ((30.0, 110.0), GAP_INSIDE_SIGMA),
+    ] {
+        let (lo, hi): (f64, f64) = range;
+        let xs = sample(N, || skewed_gap(&rnd, range, sigma));
+        // The model written out again: log-normal with the range's mean, clamped.
+        let reference = Rnd::new(Some(17));
+        let m = (lo + hi) / 2.0;
+        let expected = mean_sd(&sample(N, || {
+            (m.ln() - sigma * sigma / 2.0 + sigma * reference.gauss(0.0, 1.0))
+                .exp()
+                .clamp(lo * 0.5, hi * 3.0)
+        }))
+        .0;
+        let (mean, _) = mean_sd(&xs);
+        assert_close("gap mean", mean, expected, 0.01);
+        assert_close("gap mean vs the old flat range", mean, m, 0.05);
+        assert!(xs.iter().all(|x| (lo * 0.5..=hi * 3.0).contains(x)));
+        // Mostly short (median below the mean) and now and then longer than the old maximum.
+        assert!(median(&xs) < mean, "{range:?}: no right skew");
+        let longer = xs.iter().filter(|x| **x > hi).count() as f64 / N as f64;
+        assert!(
+            longer > 0.02,
+            "{range:?}: {longer} of the gaps beat the old maximum"
+        );
+    }
+}
+
+#[test]
+fn wheel_pushes_glide_frame_by_frame_off_the_metronome() {
+    let rnd = Rnd::new(Some(8));
+    let frame = 1000.0 / 60.0;
+    let mut peak_later = 0;
+    let pushes = 2000;
+    for i in 0..pushes {
+        let total = 40.0 + (i % 280) as f64;
+        let duration = 90.0 + (i % 170) as f64;
+        let plan = wheel_plan(&rnd, total, duration, frame);
+        // Whole pixels that add up to the push exactly.
+        assert!(plan.iter().all(|(_, d)| *d >= 0.0 && d.fract() == 0.0));
+        assert_eq!(plan.iter().map(|(_, d)| d).sum::<f64>(), total.round());
+        // One event per frame, about as many as the push lasts.
+        let steps = ((duration / frame).round() as usize).max(2);
+        assert_eq!(plan.len(), steps);
+        assert_eq!(plan[0].0, 0.0);
+        let gaps: Vec<f64> = plan.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        assert!(
+            gaps.iter()
+                .all(|g| (frame * 0.85 - 1e-9..=frame * 1.15 + 1e-9).contains(g))
+        );
+        if gaps.len() >= 3 {
+            let distinct: HashSet<u64> = gaps.iter().map(|g| (g * 100.0).round() as u64).collect();
+            assert!(distinct.len() * 2 > gaps.len(), "a metronome: {gaps:?}");
+        }
+        // The speed rises before it dies away.
+        let deltas: Vec<f64> = plan.iter().map(|(_, d)| *d).collect();
+        let top = deltas.iter().cloned().fold(0.0, f64::max);
+        if deltas.iter().position(|d| *d == top).unwrap() > 0 {
+            peak_later += 1;
+        }
+    }
+    assert!(
+        peak_later * 10 > pushes * 8,
+        "{peak_later} of {pushes} pushes speed up first"
+    );
 }
 
 #[test]
