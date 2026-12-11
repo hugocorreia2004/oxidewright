@@ -133,6 +133,23 @@ pub(crate) fn clamp_viewport(x: f64, y: f64) -> (f64, f64) {
     (clamp(x, 50.0, 1800.0), clamp(y, 50.0, 1000.0))
 }
 
+/// How close to the right and bottom edges of the visible area the hand goes, px.
+const VIEW_EDGE: f64 = 10.0;
+
+/// Keeps a point inside the visible part of the page, `view` (CSS px without
+/// the scrollbars), a little away from its right and bottom edges. The fixed
+/// area of [`clamp_viewport`] reaches past a smaller window, and outside it
+/// the page no longer gets the mouse moves or the wheel. Without `view` (or
+/// one too small to be real), [`clamp_viewport`].
+pub(crate) fn clamp_in_view(x: f64, y: f64, view: Option<(f64, f64)>) -> (f64, f64) {
+    match view {
+        Some((w, h)) if w.is_finite() && h.is_finite() && w >= 200.0 && h >= 200.0 => {
+            (clamp(x, 50.0, w - VIEW_EDGE), clamp(y, 50.0, h - VIEW_EDGE))
+        }
+        _ => clamp_viewport(x, y),
+    }
+}
+
 /// The maximum mean mouse speed, px/s.
 pub(crate) const MAX_SPEED: f64 = 1500.0;
 
@@ -331,6 +348,31 @@ pub(crate) fn hand_multiplier(rnd: &Rnd, a: char, b: char) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_in_view_keeps_the_hand_on_the_page() {
+        // A 1280x720 page: past the right or bottom edge it stops 10 px inside.
+        let view = Some((1280.0, 720.0));
+        assert_eq!(clamp_in_view(1500.0, 900.0, view), (1270.0, 710.0));
+        assert_eq!(clamp_in_view(1290.0, 300.0, view), (1270.0, 300.0));
+        // Inside, untouched; the top and left limits stay where they were.
+        assert_eq!(clamp_in_view(640.0, 360.0, view), (640.0, 360.0));
+        assert_eq!(clamp_in_view(10.0, -5.0, view), (50.0, 50.0));
+        // A large screen is not cut at the old 1800x1000.
+        assert_eq!(
+            clamp_in_view(2400.0, 1300.0, Some((2545.0, 1340.0))),
+            (2400.0, 1300.0)
+        );
+        // Unknown, or not a real page: the usual area.
+        for v in [
+            None,
+            Some((0.0, 0.0)),
+            Some((f64::NAN, 700.0)),
+            Some((150.0, 700.0)),
+        ] {
+            assert_eq!(clamp_in_view(1900.0, 1100.0, v), (1800.0, 1000.0));
+        }
+    }
 
     #[test]
     fn smooth_profile_is_monotonic_from_0_to_1() {

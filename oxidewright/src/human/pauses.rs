@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::math::{Rnd, clamp_viewport, pnoise1};
+use super::math::{Rnd, clamp_in_view, pnoise1};
 use super::{Human, wait_until};
 use crate::{Page, Result};
 
@@ -156,6 +156,7 @@ impl Human {
         let rnd = self.rnd();
         let mut left = duration_s * 1000.0;
         let real_end = Instant::now() + Duration::from_secs_f64(duration_s + 2.0);
+        let mut view_read: Option<Option<(f64, f64)>> = None;
         while left > 0.0 {
             let wait = left.min(rnd.uniform(500.0, 2200.0));
             left -= wait;
@@ -167,11 +168,16 @@ impl Human {
             if r >= 0.45 {
                 continue; // the hand stays still
             }
+            // The visible area, read at the first move of this pause.
+            let view = match view_read {
+                Some(v) => v,
+                None => *view_read.insert(self.view_size(page).await),
+            };
             let (x, y) = self.mouse_position(page);
             let (nx, ny) = if r < 0.38 {
-                clamp_viewport(x + rnd.gauss(0.0, 5.0), y + rnd.gauss(0.0, 3.0))
+                clamp_in_view(x + rnd.gauss(0.0, 5.0), y + rnd.gauss(0.0, 3.0), view)
             } else {
-                clamp_viewport(x + rnd.gauss(0.0, 35.0), y + rnd.gauss(0.0, 20.0))
+                clamp_in_view(x + rnd.gauss(0.0, 35.0), y + rnd.gauss(0.0, 20.0), view)
             };
             let budget = real_end.saturating_duration_since(Instant::now());
             match tokio::time::timeout(budget, self.move_to_target(page, nx, ny, 40.0)).await {
@@ -199,12 +205,13 @@ impl Human {
         let end = start + Duration::from_secs_f64(duration_s);
         let offset = self.traits().noise_seed + rnd.uniform(0.0, 100.0);
         let mouse = page.mouse();
+        let view = self.view_size(page).await;
         while Instant::now() < end {
             let (mx, my) = self.mouse_position(page);
             let t = start.elapsed().as_secs_f64();
             let dx = pnoise1(self.perm(), t * 0.8 + offset, 2, 0.5) * 25.0;
             let dy = pnoise1(self.perm(), t * 0.6 + offset + 200.0, 2, 0.5) * 15.0;
-            let (cx, cy) = clamp_viewport(mx + dx, my + dy);
+            let (cx, cy) = clamp_in_view(mx + dx, my + dy, view);
             let (nx, ny) = (self.on_grid(cx), self.on_grid(cy));
             // The pause never waits for the mouse longer than it lasts.
             let budget = end.saturating_duration_since(Instant::now());
@@ -350,14 +357,18 @@ impl Human {
             return Ok(());
         }
         let end = Instant::now() + Duration::from_secs_f64(real_ms / 1000.0);
+        // Start the move after a moment of the gap, not right at its start
+        // (meanwhile, read the visible area, so the hand stays on the page).
+        let (_, view) = tokio::join!(
+            self.sleep_plain(real_ms * rnd.uniform(0.1, 0.35)),
+            self.view_size(page)
+        );
         let (x, y) = self.mouse_position(page);
         let (nx, ny) = if rnd.random() < 0.8 {
-            clamp_viewport(x + rnd.gauss(0.0, 7.0), y + rnd.gauss(0.0, 5.0))
+            clamp_in_view(x + rnd.gauss(0.0, 7.0), y + rnd.gauss(0.0, 5.0), view)
         } else {
-            clamp_viewport(x + rnd.gauss(0.0, 30.0), y + rnd.gauss(0.0, 22.0))
+            clamp_in_view(x + rnd.gauss(0.0, 30.0), y + rnd.gauss(0.0, 22.0), view)
         };
-        // Start the move after a moment of the gap, not right at its start.
-        self.sleep_plain(real_ms * rnd.uniform(0.1, 0.35)).await;
         let budget = end.saturating_duration_since(Instant::now());
         match tokio::time::timeout(budget, self.move_to_target(page, nx, ny, 40.0)).await {
             Err(_) => return Ok(()), // the gap is over: the move stops where it is
@@ -427,7 +438,8 @@ impl Human {
         }
         // Went past (a flick, or sometimes the others): a small push back.
         if left < -15.0 || (distance >= 200.0 && rnd.random() < 0.1) {
-            self.sleep(rnd.uniform(200.0, 550.0)).await;
+            self.sleep(skewed_gap(rnd, (200.0, 550.0), GAP_BETWEEN_SIGMA) * tempo)
+                .await;
             let back = if left < 0.0 {
                 -left
             } else {
@@ -436,7 +448,7 @@ impl Human {
             self.wheel_push(
                 page,
                 -sign * back.clamp(25.0, 160.0),
-                rnd.uniform(90.0, 160.0),
+                rnd.uniform(90.0, 160.0) * tempo,
             )
             .await?;
         }
