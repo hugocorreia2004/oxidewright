@@ -160,7 +160,7 @@ impl Human {
     }
 
     /// The display frame (ms), only if plausible (30-240 Hz); else 60 Hz.
-    fn frame_ms(&self) -> f64 {
+    pub(crate) fn frame_ms(&self) -> f64 {
         let f = self.cfg().frame_ms;
         if f.is_finite() && (4.0..=34.0).contains(&f) {
             f

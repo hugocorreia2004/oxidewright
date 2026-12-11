@@ -2123,6 +2123,11 @@ mod certificate_tests {
 /// Installs rustls' ring provider as the process default when none is set
 /// yet (reqwest is built without a provider of its own). A provider the
 /// application already installed is kept.
+///
+/// rustls 0.23.48 marks the ring provider deprecated (no post-quantum key
+/// exchange). It is still the chosen provider here: aws-lc needs cmake/nasm
+/// to build.
+#[allow(deprecated)]
 pub(crate) fn ensure_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();

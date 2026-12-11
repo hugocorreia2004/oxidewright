@@ -32,8 +32,11 @@
 //! - **Pauses and reading**: pauses whose length depends on what just
 //!   happened, with the mouse drifting meanwhile; reading a text with the
 //!   mouse resting near the next target or loosely following lines.
-//! - **Scrolling**: wheel pushes that glide and slow down, in gestures, with
-//!   the person's own style; lists inside menus scrolled with the wheel.
+//! - **Scrolling**: wheel pushes that glide (one event per display frame, a
+//!   little irregular, speeding up and dying away), in gestures with pauses
+//!   that have a long tail, in the person's own style and tempo; between
+//!   gestures the hand may move the mouse a little; lists inside menus
+//!   scrolled with the wheel.
 //! - **Touch**: taps and swipes for mobile profiles ([`Human::mobile`]).
 
 mod correction;
@@ -100,6 +103,13 @@ pub struct Traits {
     pub reads_texts: bool,
     /// How this person scrolls.
     pub scroll_style: ScrollStyle,
+    /// Multiplies how long this person's scroll pushes and the gaps between
+    /// them last (0.65-1.55, mean 1): some people scroll briskly, others
+    /// take their time.
+    pub scroll_tempo: f64,
+    /// Chance of moving the mouse a little between two scroll gestures
+    /// (a resting hand adjusts; some people keep it perfectly still).
+    pub scroll_mouse: f64,
 }
 
 impl Traits {
@@ -146,9 +156,20 @@ impl Traits {
                 ],
                 &[30.0, 35.0, 15.0, 20.0],
             ),
+            scroll_tempo: rnd
+                .lognorm(-SCROLL_TEMPO_SIGMA.powi(2) / 2.0, SCROLL_TEMPO_SIGMA)
+                .clamp(0.65, 1.55),
+            scroll_mouse: if rnd.random() < 0.65 {
+                rnd.uniform(0.3, 0.75)
+            } else {
+                rnd.uniform(0.0, 0.08)
+            },
         }
     }
 }
+
+/// The spread of [`Traits::scroll_tempo`] (log-normal, mean 1 before the clamp).
+pub(crate) const SCROLL_TEMPO_SIGMA: f64 = 0.22;
 
 #[derive(Clone, Debug)]
 struct Config {
@@ -234,6 +255,8 @@ impl Human {
         );
         variations.insert("reads_texts".into(), traits.reads_texts.into());
         variations.insert("scroll_style".into(), traits.scroll_style.as_str().into());
+        variations.insert("scroll_tempo".into(), r2(traits.scroll_tempo).into());
+        variations.insert("scroll_mouse".into(), r2(traits.scroll_mouse).into());
         variations.insert("typing_rhythm".into(), r2(traits.typing_rhythm).into());
         variations.insert("speed".into(), r2(traits.speed_factor).into());
         Self {
