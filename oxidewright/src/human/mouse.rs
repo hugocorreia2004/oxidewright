@@ -1,13 +1,15 @@
 //! Mouse movement and clicks.
 
+use std::future::IntoFuture;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use super::math::{
-    MAX_SPEED, PathStyle, Point, build_path, clamp, clamp_viewport, fitts_time, overshoot_point,
+    MAX_SPEED, PathStyle, Point, build_path, clamp, clamp_in_view, fitts_time, overshoot_point,
     round1, should_overshoot, smooth_profile,
 };
+use super::pauses::{GAP_BETWEEN_SIGMA, GAP_INSIDE_SIGMA, skewed_gap};
 use super::{FRAME_60HZ, Human, page_of, wait_until};
 use crate::{BoundingBox, Locator, Page, Result, WaitForSelectorState};
 
@@ -157,6 +159,27 @@ impl Human {
             mt_ms = dist / MAX_SPEED * 1000.0;
         }
         mt_ms
+    }
+
+    /// The visible part of the page (CSS px, without the scrollbars), read in
+    /// an isolated world; `None` if the page does not answer in time (it is
+    /// loading, say).
+    pub(crate) async fn view_size(&self, page: &Page) -> Option<(f64, f64)> {
+        #[derive(Deserialize)]
+        struct View {
+            w: f64,
+            h: f64,
+        }
+        let read = page
+            .evaluate::<View>(
+                "() => { const d = document.documentElement; return { w: Math.min(d.clientWidth || innerWidth, innerWidth), h: Math.min(d.clientHeight || innerHeight, innerHeight) }; }",
+            )
+            .isolated_context(true)
+            .into_future();
+        match tokio::time::timeout(Duration::from_millis(300), read).await {
+            Ok(Ok(v)) => Some((v.w, v.h)),
+            _ => None,
+        }
     }
 
     /// The display frame (ms), only if plausible (30-240 Hz); else 60 Hz.
@@ -316,7 +339,7 @@ impl Human {
         if r < 0.12 {
             return;
         }
-        self.sleep(rnd.uniform(80.0, 350.0)).await;
+        let (_, view) = tokio::join!(self.sleep(rnd.uniform(80.0, 350.0)), self.view_size(page));
         let (x, y) = self.mouse_position(page);
         let (nx, mut ny);
         if r < 0.4 {
@@ -333,7 +356,7 @@ impl Human {
                 }
             }
         }
-        let (cx, cy) = clamp_viewport(nx, ny);
+        let (cx, cy) = clamp_in_view(nx, ny, view);
         let _ = self.move_to_target(page, cx, cy, 60.0).await;
     }
 
@@ -389,7 +412,11 @@ impl Human {
                 };
                 self.scroll(&page, delta.abs().min(3000.0), direction)
                     .await?;
-                self.sleep(rnd.uniform(120.0, 350.0)).await;
+                // Look whether it is there: mostly a short stop, now and then a longer one.
+                self.sleep(
+                    skewed_gap(rnd, (120.0, 350.0), GAP_BETWEEN_SIGMA) * self.traits().scroll_tempo,
+                )
+                .await;
                 let after = locator.bounding_box().await.ok().flatten();
                 match after {
                     Some(a) if (a.y - b.y).abs() >= 5.0 => {}
@@ -446,6 +473,7 @@ impl Human {
             return { lx: lr.left, ly: lr.top, lw: lr.width, lh: lr.height, ey: er.top, eh: er.height, top: c.scrollTop };
         }"#;
         let rnd = self.rnd();
+        let tempo = self.traits().scroll_tempo;
         let mut top_before: Option<f64> = None;
         for round in 0..60 {
             let g: Option<Geo> = locator.evaluate(GEO).await.ok().flatten();
@@ -470,7 +498,8 @@ impl Human {
                     g.lw,
                 )
                 .await?;
-                self.sleep(rnd.uniform(150.0, 400.0)).await;
+                self.sleep(skewed_gap(rnd, (150.0, 400.0), GAP_BETWEEN_SIGMA))
+                    .await;
             }
             let sign = if below { 1.0 } else { -1.0 };
             let left = if below {
@@ -478,7 +507,9 @@ impl Human {
             } else {
                 g.ly - g.ey
             };
-            // Far: a gesture of 2-4 pushes; near: a small one, then look.
+            // Far: a gesture of 2-4 pushes; near: a small one, then look. Like
+            // the page scroll, the gaps have a long tail and follow the
+            // person's scroll tempo.
             let pushes = if left > 250.0 { rnd.randint(2, 4) } else { 1 };
             for k in 0..pushes {
                 let px = if left > 250.0 {
@@ -486,13 +517,16 @@ impl Human {
                 } else {
                     (left + rnd.uniform(15.0, 45.0)).min(rnd.uniform(50.0, 110.0))
                 };
-                self.wheel_push(page, sign * px, rnd.uniform(90.0, 170.0))
+                self.wheel_push(page, sign * px, rnd.uniform(90.0, 170.0) * tempo)
                     .await?;
                 if k < pushes - 1 {
-                    self.sleep(rnd.uniform(40.0, 130.0)).await;
+                    self.sleep(skewed_gap(rnd, (40.0, 130.0), GAP_INSIDE_SIGMA) * tempo)
+                        .await;
                 }
             }
-            self.sleep(rnd.uniform(200.0, 600.0)).await;
+            // Look where it is.
+            self.sleep(skewed_gap(rnd, (200.0, 600.0), GAP_BETWEEN_SIGMA) * tempo)
+                .await;
         }
         Ok(Some(false))
     }

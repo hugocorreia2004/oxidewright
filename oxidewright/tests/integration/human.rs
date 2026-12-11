@@ -365,6 +365,95 @@ fn between_scroll_gestures_the_hand_may_move_the_mouse() {
 }
 
 #[test]
+fn the_hand_stays_on_the_page() {
+    run(|t| async move {
+        // A page that adds up the wheel the page itself sees. Out of the
+        // visible area the page gets no wheel event but still scrolls.
+        t.page
+            .set_content(
+                r#"<!doctype html><script>window.seen = 0; addEventListener('wheel', e => { window.seen += e.deltaY; }, true);</script><div style="height:20000px"></div>"#,
+            )
+            .await
+            .unwrap();
+        let (w, h): (f64, f64) = t
+            .page
+            .evaluate("() => [Math.min(document.documentElement.clientWidth, innerWidth), Math.min(document.documentElement.clientHeight, innerHeight)]")
+            .await
+            .unwrap();
+        for seed in 0..4 {
+            let human = Human::with_seed(seed);
+            let mut traits = human.traits();
+            traits.scroll_mouse = 1.0;
+            human.set_traits(traits);
+            // The mouse near the bottom right corner: the moves between
+            // gestures and the drift lean out of a small window.
+            human
+                .move_to_target(&t.page, w - 12.0, h - 12.0, 20.0)
+                .await
+                .unwrap();
+            let y0: f64 = t.page.evaluate("() => scrollY").await.unwrap();
+            let seen0: f64 = t.page.evaluate("() => window.seen").await.unwrap();
+            human
+                .scroll(&t.page, 1500.0, ScrollDirection::Down)
+                .await
+                .unwrap();
+            human.idle(1.0).await;
+            let y1: f64 = t.page.evaluate("() => scrollY").await.unwrap();
+            let seen1: f64 = t.page.evaluate("() => window.seen").await.unwrap();
+            assert!(y1 - y0 > 1000.0, "seed {seed}: scrolled {}", y1 - y0);
+            assert!(
+                ((y1 - y0) - (seen1 - seen0)).abs() < 2.0,
+                "seed {seed}: the page scrolled {} px but saw {} px of wheel",
+                y1 - y0,
+                seen1 - seen0
+            );
+            let (x, y) = human.mouse_position(&t.page);
+            assert!(
+                x < w && y < h,
+                "seed {seed}: the mouse left the page: {x},{y}"
+            );
+        }
+    });
+}
+
+#[test]
+fn scrolls_an_option_list_with_the_wheel() {
+    run(|t| async move {
+        let options: String = (0..50)
+            .map(|i| {
+                format!(r#"<div role="option" id="o{i}" style="height:24px">Option {i}</div>"#)
+            })
+            .collect();
+        t.page
+            .set_content(format!(
+                r#"{RECORDER}<div role="listbox" id="l" style="position:absolute;left:300px;top:100px;width:200px;height:200px;overflow-y:auto">{options}</div>"#
+            ))
+            .await
+            .unwrap();
+        let human = Human::with_seed(3);
+        human.click(&t.page.locator("#o44")).await.unwrap();
+        let ev = events(&t.page).await;
+        // The list rolled under the wheel (with the mouse over it), not in one jump.
+        let wheels: Vec<&Ev> = ev.iter().filter(|e| e.kind == "wheel").collect();
+        assert!(wheels.len() > 10, "{} wheel events", wheels.len());
+        assert!(wheels.iter().all(|e| {
+            let (x, y) = (e.x.unwrap(), e.y.unwrap());
+            (300.0..500.0).contains(&x) && (100.0..300.0).contains(&y)
+        }));
+        assert!(
+            ev.iter()
+                .any(|e| e.kind == "click" && e.target.as_deref() == Some("o44"))
+        );
+        let top: f64 = t
+            .page
+            .evaluate("() => document.getElementById('l').scrollTop")
+            .await
+            .unwrap();
+        assert!(top > 800.0, "{top}");
+    });
+}
+
+#[test]
 fn on_the_grid_moves_are_whole_pixels_one_per_frame() {
     run(|t| async move {
         const FRAME: f64 = 1000.0 / 60.0;
