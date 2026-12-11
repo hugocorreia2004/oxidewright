@@ -22,6 +22,10 @@ fn asset(name: &str) -> PathBuf {
 
 /// An HTTPS server that requires a client certificate signed by the test
 /// CA and answers with the certificate's subject. Returns its origin.
+// rustls 0.23.49 deprecated `ServerConfig::builder` and
+// `WebPkiClientVerifier::builder` (they take the process default provider,
+// installed just below); the test keeps them, like `ensure_crypto_provider`.
+#[allow(deprecated)]
 async fn start_cc_server() -> String {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certs: Vec<CertificateDer<'static>> =
