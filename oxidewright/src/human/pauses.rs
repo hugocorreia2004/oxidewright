@@ -319,7 +319,7 @@ impl Human {
     /// jump). The times are the hand's, not the pace's.
     pub(crate) async fn wheel_push(&self, page: &Page, total: f64, duration_ms: f64) -> Result<()> {
         let sign = if total < 0.0 { -1.0 } else { 1.0 };
-        let plan = wheel_plan(&self.rnd(), total.abs(), duration_ms, self.frame_ms());
+        let plan = wheel_plan(self.rnd(), total.abs(), duration_ms, self.frame_ms());
         let t0 = Instant::now();
         let mouse = page.mouse();
         for (at_ms, delta) in plan {
@@ -415,13 +415,13 @@ impl Human {
                 self.wheel_push(page, sign * px, push_ms).await?;
                 left -= px;
                 if k < pushes - 1 && left > 0.0 {
-                    self.sleep(skewed_gap(&rnd, inside_r, GAP_INSIDE_SIGMA) * tempo)
+                    self.sleep(skewed_gap(rnd, inside_r, GAP_INSIDE_SIGMA) * tempo)
                         .await;
                 }
                 k += 1;
             }
             if left > 0.0 {
-                let gap = skewed_gap(&rnd, between_r, GAP_BETWEEN_SIGMA) * tempo;
+                let gap = skewed_gap(rnd, between_r, GAP_BETWEEN_SIGMA) * tempo;
                 self.rest_between_gestures(page, gap).await?;
             }
         }
