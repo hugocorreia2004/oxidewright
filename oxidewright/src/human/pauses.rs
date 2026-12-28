@@ -148,6 +148,63 @@ impl ScrollStyle {
     }
 }
 
+/// The size of the next gesture in a list with its own scroll (Provincia/County).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GestoRolagemLista {
+    /// The gesture, in px (always > 0).
+    pub px: f64,
+    /// The pause (ms range) after the gesture, so the eye can see where it stopped.
+    pub pausa: (f64, f64),
+    /// Far from the target: a big gesture that closes the gap quickly.
+    pub longe: bool,
+}
+
+/// How far the wheel turns in a LIST with its own scroll: far from the target
+/// (the option letter) big pushes close the gap quickly; near it, small
+/// gestures to land on it. `distancia` is the px between the centre of the
+/// option and the centre of the list; `altura_opcao`/`altura_lista` are px.
+/// `u(lo, hi)` draws a uniform number (the person's random source).
+pub(crate) fn gesto_rolagem_lista(
+    distancia: f64,
+    altura_opcao: f64,
+    altura_lista: f64,
+    u: &impl Fn(f64, f64) -> f64,
+) -> GestoRolagemLista {
+    let alt = altura_opcao.max(14.0);
+    let dist = distancia.max(0.0);
+    let longe = dist > (altura_lista * 0.9).max(alt * 6.0);
+    let teto_longe = (altura_lista * u(3.5, 6.5))
+        .max(alt * 10.0)
+        .clamp(220.0, 1700.0);
+    if longe {
+        let px = ((dist * 0.55).min(260.0))
+            .max(dist * u(0.35, 0.65))
+            .min(teto_longe);
+        return GestoRolagemLista {
+            px: px.max(1.0),
+            pausa: (200.0, 560.0),
+            longe: true,
+        };
+    }
+    if dist > alt * 1.8 {
+        let px = (dist * u(0.55, 0.9))
+            .max(40.0)
+            .min((altura_lista * 0.65).max(alt * 4.0));
+        return GestoRolagemLista {
+            px: px.max(1.0),
+            pausa: (120.0, 340.0),
+            longe: false,
+        };
+    }
+    // Near: a small push, sometimes a little back or a quarter of a line past it.
+    let px = 12.0_f64.max((36.0_f64.max(alt * 1.5)).min(dist + u(-alt * 0.2, alt * 0.25)));
+    GestoRolagemLista {
+        px,
+        pausa: (100.0, 300.0),
+        longe: false,
+    }
+}
+
 impl Human {
     /// The drift on the pixel grid: the hand is still most of the time;
     /// sometimes a small adjustment, rarely a larger reposition, always with
@@ -416,9 +473,12 @@ impl Human {
             let mut k = 0;
             while k < pushes && left > 0.0 {
                 // A flick goes past the target (corrected at the end); the others stop near it.
-                let mut px = rnd
-                    .triangular(px_r.0, px_r.1, (px_r.0 + px_r.1) / 2.0)
-                    .round();
+                // Far away, the pushes grow with what is left (a 1500 px scroll is a
+                // few big gestures, not 20 equal ones); near it they go back to the
+                // style's size.
+                let escala = (left / 700.0).clamp(1.0, 2.6);
+                let mut px =
+                    (rnd.triangular(px_r.0, px_r.1, (px_r.0 + px_r.1) / 2.0) * escala).round();
                 if style != ScrollStyle::Flick || px < left {
                     px = px.min(left.max(20.0));
                 }
