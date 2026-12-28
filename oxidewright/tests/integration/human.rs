@@ -453,6 +453,109 @@ fn scrolls_an_option_list_with_the_wheel() {
     });
 }
 
+/// A dropdown of 120 options (like Provincia/County): a button opens a list
+/// below it, inside a long page. Same page as the Node `caixa-pequena` test.
+fn html_dropdown() -> String {
+    let itens: String = (0..120)
+        .map(|i| format!(r#"<li role="option" id="o{i}">Condado {:03}</li>"#, i + 1))
+        .collect();
+    format!(
+        r#"<!doctype html><meta charset="utf-8">
+<style>
+  body{{margin:0;font:14px Arial}}
+  #topo,#fim{{height:900px;border-left:3px dashed #ddd;padding-left:8px}}
+  main{{width:560px;margin:0 auto;padding:0 20px}}
+  .dd{{position:relative}}
+  #campo{{width:520px;height:48px;text-align:left;font:15px Arial}}
+  #lista{{position:absolute;left:0;top:48px;width:520px;max-height:240px;overflow-y:auto;margin:0;padding:0;list-style:none;border:1px solid #888;background:#fff;display:none}}
+  #lista li{{padding:9px 12px}}
+</style>
+<div id="topo">topo</div>
+<main><div class="dd">
+  <button id="campo" type="button" aria-haspopup="listbox" aria-expanded="false">Escolher</button>
+  <ul id="lista" role="listbox">{itens}</ul>
+</div></main>
+<div id="fim">fim</div>
+<script>
+  const b = document.getElementById('campo'), l = document.getElementById('lista');
+  b.addEventListener('click', () => {{
+    const abrir = l.style.display !== 'block';
+    l.style.display = abrir ? 'block' : 'none';
+    b.setAttribute('aria-expanded', String(abrir));
+  }});
+  l.querySelectorAll('li').forEach((li) => li.addEventListener('click', () => {{
+    b.textContent = li.textContent;
+    l.style.display = 'none';
+    b.setAttribute('aria-expanded', 'false');
+  }}));
+</script>"#
+    )
+}
+
+#[test]
+fn small_window_click_on_dropdown_raises_field_and_page_so_the_list_fits() {
+    run(|t| async move {
+        t.page.set_viewport_size((700, 320)).await.unwrap();
+        t.page.set_content(html_dropdown()).await.unwrap();
+        let human = Human::with_seed(1);
+        human.click(&t.page.locator("#campo")).await.unwrap();
+        let y: f64 = t
+            .page
+            .evaluate("() => document.querySelector('#campo').getBoundingClientRect().top")
+            .await
+            .unwrap();
+        assert!(
+            (0.0..140.0).contains(&y),
+            "field should end near the top, was y={y}"
+        );
+        let display: String = t
+            .page
+            .evaluate("() => getComputedStyle(document.querySelector('#lista')).display")
+            .await
+            .unwrap();
+        assert_eq!(display, "block");
+    });
+}
+
+#[test]
+fn small_window_open_list_below_scrolls_page_to_option_and_clicks() {
+    run(|t| async move {
+        t.page.set_viewport_size((700, 320)).await.unwrap();
+        t.page.set_content(html_dropdown()).await.unwrap();
+        // Put the field low on the screen (without using the human click,
+        // which would already raise it) and open the list: the case where the
+        // list is cut by the bottom of the window.
+        let _: f64 = t
+            .page
+            .evaluate("() => { window.scrollTo(0, 650); return 1; }")
+            .await
+            .unwrap();
+        let antes = t
+            .page
+            .locator("#campo")
+            .bounding_box()
+            .await
+            .unwrap()
+            .unwrap();
+        t.page.locator("#campo").click().await.unwrap();
+        assert!(antes.y > 200.0, "field should start low, y={}", antes.y);
+        let display: String = t
+            .page
+            .evaluate("() => getComputedStyle(document.querySelector('#lista')).display")
+            .await
+            .unwrap();
+        assert_eq!(display, "block");
+        let human = Human::with_seed(2);
+        human.click(&t.page.locator("#o119")).await.unwrap();
+        let texto: String = t
+            .page
+            .evaluate("() => document.querySelector('#campo').innerText")
+            .await
+            .unwrap();
+        assert_eq!(texto.trim(), "Condado 120");
+    });
+}
+
 #[test]
 fn on_the_grid_moves_are_whole_pixels_one_per_frame() {
     run(|t| async move {

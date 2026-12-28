@@ -6,7 +6,9 @@ use std::collections::HashSet;
 use std::f64::consts::PI;
 
 use super::math::{Rnd, clamp};
-use super::pauses::{GAP_BETWEEN_SIGMA, GAP_INSIDE_SIGMA, Reading, skewed_gap, wheel_plan};
+use super::pauses::{
+    GAP_BETWEEN_SIGMA, GAP_INSIDE_SIGMA, Reading, gesto_rolagem_lista, skewed_gap, wheel_plan,
+};
 use super::{Human, PauseKind, ReadingKind, SCROLL_TEMPO_SIGMA, ScrollStyle, Speed, Traits};
 
 const N: usize = 200_000;
@@ -596,4 +598,51 @@ fn times_between_keys_follow_the_model() {
     .0;
     assert_close("block pause x2", at2 - inside2, 820.0, 0.03);
     assert_close("inside a block x2", inside2, inside, 0.03);
+}
+
+#[test]
+fn a_lista_longa_gestos_grandes_longe_e_pequenos_perto() {
+    let meio = |lo: f64, hi: f64| (lo + hi) / 2.0;
+    let mut passos: Vec<f64> = Vec::new();
+    let mut dist = 4800.0;
+    for _ in 0..20 {
+        if dist <= 0.0 {
+            break;
+        }
+        let g = gesto_rolagem_lista(dist, 32.0, 280.0, &meio);
+        assert!(
+            g.px > 0.0 && g.px <= (dist + 10.0).max(1100.0),
+            "dist {dist}: {}",
+            g.px
+        );
+        passos.push(g.px.round());
+        dist -= g.px;
+    }
+    assert!(passos[0] >= 300.0, "primeiro passo pequeno: {}", passos[0]);
+    assert!(
+        passos.len() <= 12,
+        "demasiados gestos: {} ({passos:?})",
+        passos.len()
+    );
+    assert!(
+        *passos.last().unwrap() <= 100.0,
+        "último passo grande: {}",
+        passos.last().unwrap()
+    );
+    assert!(
+        passos[..4].iter().all(|p| *p >= 300.0),
+        "longe devia ser sempre grande: {passos:?}"
+    );
+    // Perto do alvo (dentro de 1,5 linhas) é uma correção pequena, nunca um salto.
+    for d in [20.0, 45.0, 60.0] {
+        let g = gesto_rolagem_lista(d, 32.0, 280.0, &meio);
+        assert!(g.px <= 80.0 && !g.longe, "perto d={d} deu {}", g.px);
+    }
+    // Meio caminho: um empurrão intermédio, entre os grandes e os pequenos.
+    let medio = gesto_rolagem_lista(280.0, 32.0, 280.0, &meio);
+    assert!(
+        medio.px >= 100.0 && medio.px <= 280.0,
+        "meio caminho deu {}",
+        medio.px
+    );
 }

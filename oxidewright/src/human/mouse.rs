@@ -9,7 +9,7 @@ use super::math::{
     MAX_SPEED, PathStyle, Point, build_path, clamp, clamp_in_view, fitts_time, overshoot_point,
     round1, should_overshoot, smooth_profile,
 };
-use super::pauses::{GAP_BETWEEN_SIGMA, GAP_INSIDE_SIGMA, skewed_gap};
+use super::pauses::{GAP_BETWEEN_SIGMA, gesto_rolagem_lista, skewed_gap};
 use super::{FRAME_60HZ, Human, page_of, wait_until};
 use crate::{BoundingBox, Locator, Page, Result, WaitForSelectorState};
 
@@ -396,15 +396,38 @@ impl Human {
             .await
             .ok();
         if let Some(view) = view.filter(|v| v.h > 0.0) {
+            let eh_dropdown = eh_campo_de_lista(locator).await;
+            // A dropdown needs room below for the list to open whole; in small
+            // windows the field goes up to the top of the page.
+            let precisa_abaixo = if eh_dropdown {
+                (view.h * 0.5).clamp(220.0, 360.0)
+            } else {
+                0.0
+            };
             for _ in 0..4 {
                 let Some(b) = locator.bounding_box().await.ok().flatten() else {
                     break;
                 };
-                if b.y >= VIEW_MARGIN && b.y + b.height <= view.h - VIEW_MARGIN {
+                let dentro = b.y >= VIEW_MARGIN && b.y + b.height <= view.h - VIEW_MARGIN;
+                let espaco_abaixo = view.h - VIEW_MARGIN - (b.y + b.height);
+                if dentro && (!eh_dropdown || espaco_abaixo >= precisa_abaixo) {
                     return Ok(moved(locator, y0).await);
                 }
-                // Put the element's center between 30% and 60% of the screen height.
-                let delta = b.y + b.height / 2.0 - view.h * rnd.uniform(0.3, 0.6);
+                // In a dropdown the field goes up to the top (the list opens
+                // down); for the others the center goes between 30% and 60% of
+                // the screen height.
+                let centro_alvo = if eh_dropdown {
+                    (VIEW_MARGIN + b.height / 2.0).max(
+                        (view.h * rnd.uniform(0.14, 0.30))
+                            .min(view.h - precisa_abaixo - b.height / 2.0),
+                    )
+                } else {
+                    view.h * rnd.uniform(0.3, 0.6)
+                };
+                let delta = b.y + b.height / 2.0 - centro_alvo;
+                if delta.abs() < 8.0 {
+                    break;
+                }
                 let direction = if delta > 0.0 {
                     super::ScrollDirection::Down
                 } else {
@@ -445,9 +468,40 @@ impl Human {
             .is_ok_and(|v| v == "overlay")
     }
 
-    /// An option in a list with its own scroll: the mouse goes over the list
-    /// and the wheel scrolls it notch by notch, looking where it is. `Some(true)`:
-    /// the option is in view; `Some(false)`: the wheel did not bring it;
+    /// Scroll the window in small steps without the mouse wheel. Used when an
+    /// open dropdown list does not fit in the window: the wheel over the menu
+    /// would close it, but the page can still scroll underneath.
+    async fn rolar_pagina_em_passos(&self, page: &Page, delta: f64) -> bool {
+        if !delta.is_finite() || delta.abs() < 2.0 {
+            return false;
+        }
+        let antes: Option<f64> = page.evaluate("() => window.scrollY").await.ok();
+        let Some(antes) = antes else {
+            return false;
+        };
+        let passos = (delta.abs() / 90.0).ceil().clamp(1.0, 10.0) as u32;
+        for _ in 0..passos {
+            let dy = delta / passos as f64;
+            let _ = page
+                .evaluate::<serde_json::Value>(format!("() => window.scrollBy(0, {dy})"))
+                .await;
+            self.sleep(16.0).await;
+        }
+        let depois: Option<f64> = page.evaluate("() => window.scrollY").await.ok();
+        depois.is_some_and(|d| (d - antes).abs() > 1.0)
+    }
+
+    /// An option in a list with its own scroll (Provincia/County, dozens or
+    /// 152 options): the mouse goes over the list and turns the wheel — far
+    /// from the target (the option letter) big gestures close the gap quickly
+    /// (a few wheel turns); near it, smaller and smaller gestures to land on
+    /// it. It does not jump with `scrollIntoView` (the "very fast scroll" of
+    /// 10/11) and does not use the wheel in menus/windows where it would close
+    /// them (see [`Human::bring_into_view`]). In a small window the list or
+    /// the option can fall outside the screen: the page scrolls underneath
+    /// (without the wheel) until the option is visible before the click.
+    /// `Some(true)`: the option ends up wholly in view (in the list and in the
+    /// window); `Some(false)`: it could not (the caller uses its fallback);
     /// `None`: not an option of a scrolling list.
     async fn scroll_list(&self, page: &Page, locator: &Locator) -> Result<Option<bool>> {
         #[derive(Deserialize)]
@@ -459,6 +513,9 @@ impl Human {
             ey: f64,
             eh: f64,
             top: f64,
+            alt: f64,
+            vh: f64,
+            vw: f64,
         }
         const GEO: &str = r#"el => {
             if (!el.closest('[role="option"]') || !el.closest('[role="listbox"], [role="menu"]')) return null;
@@ -470,66 +527,128 @@ impl Human {
             }
             if (!c || c === document.body) return null;
             const lr = c.getBoundingClientRect(); const er = el.getBoundingClientRect();
-            return { lx: lr.left, ly: lr.top, lw: lr.width, lh: lr.height, ey: er.top, eh: er.height, top: c.scrollTop };
+            const alturas = Array.from(c.querySelectorAll('[role="option"]')).map((o) => o.getBoundingClientRect()).filter((r) => r.height > 0).map((r) => r.height);
+            const alt = alturas.length ? alturas.reduce((s, x) => s + x, 0) / alturas.length : er.height;
+            return { lx: lr.left, ly: lr.top, lw: lr.width, lh: lr.height, ey: er.top, eh: er.height, top: c.scrollTop, alt, vh: window.innerHeight, vw: window.innerWidth };
         }"#;
         let rnd = self.rnd();
         let tempo = self.traits().scroll_tempo;
         let mut top_before: Option<f64> = None;
-        for round in 0..60 {
+        let mut sem_mexer = 0;
+        let mut rato_na_lista = false;
+        for round in 0..32 {
             let g: Option<Geo> = locator.evaluate(GEO).await.ok().flatten();
             let Some(g) = g else {
                 return Ok(if round == 0 { None } else { Some(false) });
             };
-            let above = g.ey < g.ly + 2.0;
-            let below = g.ey + g.eh > g.ly + g.lh - 2.0;
-            if !above && !below {
+            if !g.lx.is_finite() || !g.vh.is_finite() {
+                return Ok(if round == 0 { None } else { Some(false) });
+            }
+            let margem = (g.lh * 0.03).clamp(2.0, 10.0);
+            let dentro_lista = g.ey >= g.ly + margem && g.ey + g.eh <= g.ly + g.lh - margem;
+            let dentro_ecra = g.ey >= VIEW_MARGIN && g.ey + g.eh <= g.vh - VIEW_MARGIN;
+            if dentro_lista && dentro_ecra {
                 return Ok(Some(true));
             }
-            if top_before.is_some_and(|t| (g.top - t).abs() < 1.0) {
-                return Ok(Some(false));
-            }
-            top_before = Some(g.top);
-            if round == 0 {
-                // The hand goes over the list (the option is not visible).
-                self.move_to_target(
-                    page,
-                    g.lx + g.lw * rnd.uniform(0.3, 0.75),
-                    g.ly + g.lh * rnd.uniform(0.3, 0.7),
-                    g.lw,
-                )
-                .await?;
-                self.sleep(skewed_gap(rnd, (150.0, 400.0), GAP_BETWEEN_SIGMA))
-                    .await;
-            }
-            let sign = if below { 1.0 } else { -1.0 };
-            let left = if below {
-                g.ey + g.eh - (g.ly + g.lh)
-            } else {
-                g.ly - g.ey
-            };
-            // Far: a gesture of 2-4 pushes; near: a small one, then look. Like
-            // the page scroll, the gaps have a long tail and follow the
-            // person's scroll tempo.
-            let pushes = if left > 250.0 { rnd.randint(2, 4) } else { 1 };
-            for k in 0..pushes {
-                let px = if left > 250.0 {
-                    rnd.uniform(70.0, 130.0)
+            let lista_na_vista = g.ly + g.lh > VIEW_MARGIN && g.ly < g.vh - VIEW_MARGIN;
+            // List out of the screen, or option in the list but above/below the
+            // window: scroll the page.
+            if !lista_na_vista || (dentro_lista && !dentro_ecra) {
+                let centro = if dentro_lista {
+                    g.ey + g.eh / 2.0
                 } else {
-                    (left + rnd.uniform(15.0, 45.0)).min(rnd.uniform(50.0, 110.0))
+                    g.ly + g.lh / 2.0
                 };
-                self.wheel_push(page, sign * px, rnd.uniform(90.0, 170.0) * tempo)
-                    .await?;
-                if k < pushes - 1 {
-                    self.sleep(skewed_gap(rnd, (40.0, 130.0), GAP_INSIDE_SIGMA) * tempo)
+                let alvo = if dentro_lista {
+                    g.vh * rnd.uniform(0.35, 0.55)
+                } else {
+                    g.vh * 0.5
+                };
+                let rolou = self.rolar_pagina_em_passos(page, centro - alvo).await;
+                if rolou {
+                    self.sleep(skewed_gap(rnd, (110.0, 300.0), GAP_BETWEEN_SIGMA) * tempo)
                         .await;
+                    continue;
+                }
+                if dentro_lista && !dentro_ecra {
+                    return Ok(Some(false)); // the page did not scroll: the caller jumps to view
                 }
             }
-            // Look where it is.
-            self.sleep(skewed_gap(rnd, (200.0, 600.0), GAP_BETWEEN_SIGMA) * tempo)
-                .await;
+            if top_before.is_some_and(|t| (g.top - t).abs() < 1.0) {
+                sem_mexer += 1;
+                if sem_mexer >= 2 {
+                    return Ok(Some(false)); // the wheel does not move it
+                }
+            } else {
+                sem_mexer = 0;
+            }
+            top_before = Some(g.top);
+            let x_lista = g.lx + g.lw * rnd.uniform(0.3, 0.7);
+            let y_min = (g.ly + 6.0).max(VIEW_MARGIN);
+            let y_max = (g.ly + g.lh - 6.0).min(g.vh - VIEW_MARGIN);
+            let y_lista = if y_min < y_max {
+                rnd.uniform(y_min, y_max)
+            } else {
+                clamp(g.ly + g.lh / 2.0, VIEW_MARGIN, g.vh - VIEW_MARGIN)
+            };
+            if !rato_na_lista {
+                // The hand goes over the list, in the part that is visible
+                // (not to the option, which cannot be seen yet).
+                self.move_to_target(page, x_lista, y_lista, 180.0_f64.min(g.lw))
+                    .await?;
+                self.sleep(skewed_gap(rnd, (120.0, 320.0), GAP_BETWEEN_SIGMA) * tempo)
+                    .await;
+                rato_na_lista = true;
+            }
+            // Distance from the centre of the option to the centre of the list
+            // (the zone where it sits well in view).
+            let delta = g.ey + g.eh / 2.0 - (g.ly + g.lh / 2.0);
+            let sentido = if delta > 0.0 { 1.0 } else { -1.0 };
+            let passo = gesto_rolagem_lista(delta.abs(), g.alt, g.lh, &|a, b| rnd.uniform(a, b));
+            let px = passo.px.round().max(1.0);
+            let dur =
+                (110.0 + px.sqrt() * 7.5).clamp(110.0, 430.0) * rnd.uniform(0.9, 1.12) * tempo;
+            self.wheel_push(page, sentido * px, dur).await?;
+            let pausa_ms = skewed_gap(rnd, passo.pausa, GAP_BETWEEN_SIGMA) * tempo;
+            // Between gestures the hand may adjust a little, always inside the
+            // visible list and window (leaving the list would close the menu
+            // and the wheel would scroll the page instead).
+            if rnd.random() < self.traits().scroll_mouse * 0.5 {
+                let (mx, my) = self.mouse_position(page);
+                let nx = clamp(
+                    mx + rnd.gauss(0.0, 9.0),
+                    (g.lx + 12.0).max(VIEW_MARGIN),
+                    (g.lx + g.lw - 12.0).min(g.vw - VIEW_MARGIN),
+                );
+                let ny = clamp(
+                    my + rnd.gauss(0.0, 6.0),
+                    (g.ly + 12.0).max(VIEW_MARGIN),
+                    (g.ly + g.lh - 12.0).min(g.vh - VIEW_MARGIN),
+                );
+                let _ = self.move_to_target(page, nx, ny, 60.0).await;
+                self.sleep(pausa_ms).await;
+            } else {
+                self.sleep(pausa_ms).await; // look where it stopped
+            }
         }
         Ok(Some(false))
     }
+}
+
+/// Whether the element is (or contains) a field that opens a list downwards
+/// (County, Provincia, etc.).
+async fn eh_campo_de_lista(locator: &Locator) -> bool {
+    locator
+        .evaluate::<String>(
+            r#"el => {
+                const alvo = el.matches('button[aria-haspopup], [role="combobox"], select')
+                    ? el
+                    : el.querySelector('button[aria-haspopup], [role="combobox"], select');
+                return alvo ? 'dropdown' : 'normal';
+            }"#,
+        )
+        .await
+        .is_ok_and(|r| r == "dropdown")
 }
 
 fn same_box(a: &BoundingBox, b: &BoundingBox) -> bool {
